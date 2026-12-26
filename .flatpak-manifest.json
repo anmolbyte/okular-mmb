@@ -495,8 +495,8 @@
         {
           "type": "git",
           "url": "https://invent.kde.org/graphics/okular.git",
-          "tag": "",
-          "commit": "",
+          "tag": "v26.12.0",
+          "commit": "93201b8bccca48bde6a59b67bbe8ae13f674836d",
           "x-checker-data": {
             "type": "git",
             "tag-pattern": "^v[0-9]+\\.[0-9]+\\.[0-5]$"
