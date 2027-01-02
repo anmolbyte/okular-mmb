@@ -12,40 +12,67 @@ jobs:
   check-update:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Check for new stable Okular release
         id: check
         run: |
+          set -euo pipefail
+
+          MIRROR_URL="https://github.com/KDE/okular.git"
+          MANIFEST=".flatpak-manifest.json"
+
           # Get the current tag from the manifest
-          CURRENT_TAG=$(jq -r '.modules[] | select(.name == "okular") | .sources[] | select(.type == "git" and .url == "https://invent.kde.org/graphics/okular.git") | .tag' .flatpak-manifest.json)
+          CURRENT_TAG=$(jq -r '
+            .modules[]
+            | select(.name == "okular")
+            | .sources[]
+            | select(.type == "git" and (.url == "https://invent.kde.org/graphics/okular.git" or .url == "https://github.com/KDE/okular.git"))
+            | .tag // ""
+          ' "$MANIFEST")
           echo "Current tag: $CURRENT_TAG"
 
-          # Get the latest stable tag from KDE (filter out betas like .80 .85 .90 .95 .97 .98)
-          LATEST_TAG=$(git ls-remote --tags https://invent.kde.org/graphics/okular.git \
+          # Fetch all tags once from KDE's official GitHub mirror
+          TAGS_OUTPUT=$(git ls-remote --tags "$MIRROR_URL")
+
+          # Get the latest stable tag (filter out betas like .80 .85 .90 .95 .97 .98)
+          LATEST_TAG=$(printf '%s\n' "$TAGS_OUTPUT" \
             | grep -oP 'refs/tags/\Kv[0-9]+\.[0-9]+\.[0-5]$' \
             | sort -V \
             | tail -1)
           echo "Latest stable tag: $LATEST_TAG"
 
+          if [[ ! "$LATEST_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-5]$ ]]; then
+            echo "Error: Could not determine a valid latest tag." >&2
+            exit 1
+          fi
+
           if [ "$CURRENT_TAG" = "$LATEST_TAG" ]; then
             echo "Already up to date."
             echo "updated=false" >> "$GITHUB_OUTPUT"
           else
-            # Get the commit hash for the new tag
-            LATEST_COMMIT=$(git ls-remote --tags https://invent.kde.org/graphics/okular.git "refs/tags/${LATEST_TAG}^{}" \
-              | awk '{print $1}')
-            # If no peeled tag, use the tag directly
-            if [ -z "$LATEST_COMMIT" ]; then
-              LATEST_COMMIT=$(git ls-remote --tags https://invent.kde.org/graphics/okular.git "refs/tags/${LATEST_TAG}" \
-                | awk '{print $1}')
-            fi
+            # Prefer peeled commit hash for annotated tags; fall back to direct hash
+            LATEST_COMMIT=$(printf '%s\n' "$TAGS_OUTPUT" \
+              | awk -v tag="refs/tags/${LATEST_TAG}" '
+                  $2 == tag "^{}" { peeled = $1 }
+                  $2 == tag       { direct = $1 }
+                  END { print (peeled != "" ? peeled : direct) }
+                ')
             echo "New commit: $LATEST_COMMIT"
 
+            if [[ ! "$LATEST_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "Error: Could not determine a valid commit hash for $LATEST_TAG." >&2
+              exit 1
+            fi
+
             # Update the manifest using jq to only target okular
-            jq --arg tag "$LATEST_TAG" --arg commit "$LATEST_COMMIT" \
-              '(.modules[] | select(.name == "okular") | .sources[] | select(.type == "git" and .url == "https://invent.kde.org/graphics/okular.git")) |= (.tag = $tag | .commit = $commit)' \
-              .flatpak-manifest.json > temp.json && mv temp.json .flatpak-manifest.json
+            jq --arg tag "$LATEST_TAG" --arg commit "$LATEST_COMMIT" '
+              (.modules[]
+                | select(.name == "okular")
+                | .sources[]
+                | select(.type == "git" and (.url == "https://invent.kde.org/graphics/okular.git" or .url == "https://github.com/KDE/okular.git")))
+              |= (.tag = $tag | .commit = $commit)
+            ' "$MANIFEST" > temp.json && mv temp.json "$MANIFEST"
 
             echo "updated=true" >> "$GITHUB_OUTPUT"
             echo "new_tag=$LATEST_TAG" >> "$GITHUB_OUTPUT"
@@ -54,8 +81,13 @@ jobs:
       - name: Commit and push update
         if: steps.check.outputs.updated == 'true'
         run: |
+          set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add .flatpak-manifest.json
+          if git diff --staged --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
           git commit -m "Update Okular to ${{ steps.check.outputs.new_tag }}"
           git push
